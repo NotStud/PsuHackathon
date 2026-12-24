@@ -6,10 +6,9 @@ import {
 } from '../api'
 import { getCurrentUser } from '../api'
 import { Avatar } from '../components/Avatar'
-import { SnipeImage } from '../components/SnipeImage'
+import { SnipePhoto } from '../components/SnipePhoto'
 import { rimFor } from '../rims'
 import { CooldownBadge } from '../components/CooldownBadge'
-import { Crosshair } from '../components/Crosshair'
 import { TargetIcon } from '../components/Icons'
 import { PageHeader } from '../components/PageHeader'
 import { RuleBadges } from '../components/RuleBadges'
@@ -373,28 +372,13 @@ function Feed({
               {s.headshot && s.status !== 'reversed' && <span className="badge badge-headshot">Headshot</span>}
               {s.status === 'reversed' ? 'Reversed' : uncountedMiss ? 'Miss' : `+${s.points}`}
             </span>
-            {s.photoUrl && <SnipePhoto src={s.photoUrl} crosshair={s.crosshair} />}
+            {s.photoUrl && <SnipePhoto thumbnail={s.thumbnailUrl} src={s.photoUrl} crosshair={s.crosshair} />}
             <ChallengeControls leagueId={leagueId} snipe={s} userById={userById} currentUserId={currentUserId}
               onChange={onChange} />
           </li>
         )
       })}
     </ul>
-  )
-}
-
-/** The hit photo with the crosshair the shooter had on, at the aim point (the photo's center). */
-function SnipePhoto({ src, crosshair }: { src: string; crosshair?: string | null }) {
-  const [style, color] = crosshair?.split(':') ?? []
-  return (
-    <div className="feed-shot">
-      <SnipeImage src={src} />
-      {style && color && (
-        <span className="feed-crosshair" aria-hidden>
-          <Crosshair size={48} style={style} color={color} />
-        </span>
-      )}
-    </div>
   )
 }
 

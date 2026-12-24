@@ -106,7 +106,7 @@ new league requests can configure them. Challenges use `snipe_challenges`.
 ## Private Cloudflare R2 storage on Render
 
 Keep the existing Render Docker service and Supabase DATABASE_URL. No separate API host is needed.
-The app creates the media_tickets table at startup. PostgreSQL needs the same table creation and
+The app creates the media_tickets and snipe_thumbnails tables at startup. PostgreSQL needs the same table creation and
 RLS permissions as the other tables. Use a separate test bucket for staging.
 
 1. [Create a private Standard R2 bucket](https://developers.cloudflare.com/r2/buckets/create-buckets/).
@@ -126,7 +126,9 @@ RLS permissions as the other tables. Use a separate test bucket for staging.
        R2_SECRET_ACCESS_KEY=<S3 secret access key>
 
 5. Use a test league and the browser Network tab. A photo should produce a small POST to /uploads,
-   a binary PUT to R2 (at most 256 KiB), then a small POST to /snipes containing uploadId.
+   two binary PUTs directly to R2 (up to 600 KiB for the photo and 60 KiB for its preview),
+   then a small POST to /snipes containing one uploadId. New posts fetch the preview on scroll
+   and fetch the full photo when opened. Older posts use their existing photo for both views.
    Check that a league member can view the photo via a redirect, and an outsider cannot.
    Keep signed URLs private. They grant temporary access to one object.
    Check the Render logs, R2 usage and Supabase egress after a test session.
@@ -134,11 +136,11 @@ RLS permissions as the other tables. Use a separate test bucket for staging.
 With all four variables absent, development uses bounded inline images in the configured database.
 Partial configuration fails startup. Once you have R2 references, keep R2 configured to read them.
 The application never falls back to database uploads on an R2 error. JPEG proof uploads have a
-3-minute write URL, 15-minute claim window and up to eight pending tickets per player.
+3-minute write URL, 15-minute claim window and up to eight pending shots per player.
 The server checks size, MIME and JPEG prefix, not full image validity. Profile photos go through
 the server (64 KiB maximum decoded) and are stored in the same bucket. Downloads use 5-minute
 signed URLs. Every five minutes while running the server removes up to 50 expired tickets and their
-objects, including abandoned proofs, replaced avatars and deleted league photos. There is no automatic
+objects, including abandoned previews and proofs, replaced avatars and deleted league photos. There is no automatic
 expiration of active proofs. Keep an eye on usage and set provider alerts.
 
 ### Optional migration of existing inline photos

@@ -67,6 +67,57 @@ class MediaTests(unittest.TestCase):
         api.delete_league(1, self.db, self.alice)
         self.assertEqual(self.db.exec(select(MediaTicket)).one().owner, 0)
 
+    def test_paired_r2_upload_preview_and_cleanup(self):
+        ticket = api.prepare_photo(1, api.UploadInput(size=500_000, thumbnailSize=40_000), self.db, self.alice)
+        self.assertIn("/thumbnails/1/1/", ticket["thumbnailUploadUrl"])
+        self.assertEqual(len(self.db.exec(select(MediaTicket)).all()), 2)
+        def read_object(Key, **kwargs):
+            size = 40_000 if Key.startswith("thumbnails/") else 500_000
+            return dict(ContentType="image/jpeg", ContentRange=f"bytes 0-2/{size}",
+                        Body=io.BytesIO(bytes.fromhex("ffd8ff")))
+        body = api.SnipeInput(uploadId=ticket["uploadId"], targetId=2, requestId="paired")
+        with patch.object(media.client(), "get_object", side_effect=read_object) as get:
+            result = api.submit_snipe(1, body, self.db, self.alice)
+            self.assertEqual(get.call_count, 2)
+        self.assertFalse(self.db.exec(select(MediaTicket)).all())
+        feed = api.feed(1, self.db, self.bob)
+        self.assertEqual(feed[0]["thumbnailUrl"], result["photoUrl"] + "?thumbnail=true")
+        self.assertEqual(result["thumbnailUrl"], feed[0]["thumbnailUrl"])
+        req = api.Request({"type": "http", "headers": []})
+        for preview, path in ((True, "/thumbnails/"), (False, "/proof/")):
+            response = api.snipe_photo(1, 1, req, self.db, self.bob, thumbnail=preview)
+            self.assertIn(path, response.headers["location"])
+            with self.assertRaises(HTTPException) as denied:
+                api.snipe_photo(1, 1, req, self.db, self.other, thumbnail=preview)
+            self.assertEqual(denied.exception.status_code, 403)
+        api.delete_league(1, self.db, self.alice)
+        self.assertEqual({t.key.split("/")[0] for t in self.db.exec(select(MediaTicket))}, {"proof","thumbnails"})
+
+    def test_failed_preview_keeps_tickets_for_retry(self):
+        ticket = api.prepare_photo(1, api.UploadInput(size=300, thumbnailSize=40), self.db, self.alice)
+        good = dict(ContentType="image/jpeg", ContentRange="bytes 0-2/300",
+                    Body=io.BytesIO(bytes.fromhex("ffd8ff")))
+        with patch.object(media.client(), "get_object", side_effect=[good, IOError()]), self.assertRaises(HTTPException):
+            api.submit_snipe(1, api.SnipeInput(uploadId=ticket["uploadId"], targetId=2), self.db, self.alice)
+        self.db.rollback()
+        self.assertEqual(len(self.db.exec(select(MediaTicket)).all()), 2)
+        self.assertFalse(self.db.exec(select(LeagueSnipe)).all())
+
+    def test_local_preview_uses_distinct_bytes_and_cache_key(self):
+        import base64
+        with patch.object(media, "enabled", return_value=False):
+            data = "data:image/jpeg;base64,"
+            body = api.SnipeInput(targetId=2, photoUrl=data + base64.b64encode(b"full").decode(),
+                                  thumbnailUrl=data + base64.b64encode(b"small").decode())
+            api.submit_snipe(1, body, self.db, self.alice)
+            req = api.Request({"type": "http", "headers": []})
+            full = api.snipe_photo(1, 1, req, self.db, self.bob)
+            small = api.snipe_photo(1, 1, req, self.db, self.bob, thumbnail=True)
+            self.assertEqual((full.body, small.body), (b"full", b"small"))
+            self.assertNotEqual(full.headers["etag"], small.headers["etag"])
+        with self.assertRaises(ValueError):
+            api.UploadInput(size=300, thumbnailSize=media.MAX_THUMBNAIL+1)
+
     def test_streaming_scores_across_batches(self):
         from models import Challenge
         for i in range(1, 604):

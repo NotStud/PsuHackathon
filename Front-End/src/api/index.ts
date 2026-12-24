@@ -127,22 +127,25 @@ export async function submitSnipe(
   })
 }
 
-// Keep the full camera frame for on-device hit detection only.
-async function compressProof(src: string): Promise<Blob> {
-  const image = new Image()
-  image.src = src
-  await image.decode()
+// Encode each version from the camera source. Never enlarge a small capture.
+async function encodePhoto(image: HTMLImageElement, limit: number, attempts: [number, number][]) {
   const canvas = document.createElement('canvas')
+  canvas.width = 0
   const ctx = canvas.getContext('2d')
   if (!ctx) throw new Error('Unable to resize photo.')
   try {
-    for (const [edge, quality] of [[1280, 0.8], [1024, 0.72], [800, 0.62], [640, 0.5]] as const) {
+    for (const [edge, quality] of attempts) {
       const ratio = Math.min(1, edge / Math.max(image.naturalWidth, image.naturalHeight))
-      canvas.width = Math.max(1, Math.round(image.naturalWidth * ratio))
-      canvas.height = Math.max(1, Math.round(image.naturalHeight * ratio))
-      ctx.drawImage(image, 0, 0, canvas.width, canvas.height)
+      const width = Math.max(1, Math.round(image.naturalWidth * ratio))
+      const height = Math.max(1, Math.round(image.naturalHeight * ratio))
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width
+        canvas.height = height
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(image, 0, 0, width, height)
+      }
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
-      if (blob && blob.size <= 256 * 1024) return blob
+      if (blob && blob.size <= limit) return blob
     }
     throw new Error('Photo is too large. Please retake it.')
   } finally {
@@ -150,26 +153,54 @@ async function compressProof(src: string): Promise<Blob> {
   }
 }
 
-type Ticket = { uploadUrl: string; uploadId: string } | { uploadUrl: null }
-
-async function uploadProof(leagueId: string, src: string) {
-  const photo = await compressProof(src)
-  const ticket = await request<Ticket>(`/leagues/${leagueId}/uploads`, { size: photo.size })
-  if (ticket.uploadUrl === null) {
-    // Local development without an R2 account.
-    const photoUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => resolve(reader.result as string)
-      reader.onerror = () => reject(new Error('Unable to read photo.'))
-      reader.readAsDataURL(photo)
-    })
-    return { photoUrl }
+async function photoPair(src: string) {
+  const image = new Image()
+  image.src = src
+  await image.decode()
+  // Reuse the original JPEG when it fits instead of losing detail in another JPEG pass.
+  const limit = 600 * 1024
+  let photo: Blob | undefined
+  if (src.startsWith('data:image/jpeg;base64,') && src.length <= limit * 4 / 3 + 23
+      && Math.max(image.naturalWidth, image.naturalHeight) <= 1920) {
+    const original = await (await fetch(src)).blob()
+    if (original.size <= limit) photo = original
   }
-  // A Blob has a known length. The browser adds the signed Content-Length header.
-  const result = await fetch(ticket.uploadUrl, {
+  photo ??= await encodePhoto(image, limit, [
+    [1920, 0.9], [1920, 0.83], [1600, 0.83], [1280, 0.78], [960, 0.72], [800, 0.6],
+  ])
+  const thumbnail = await encodePhoto(image, 60 * 1024, [
+    [480, 0.8], [480, 0.68], [400, 0.62], [320, 0.55], [256, 0.5],
+  ])
+  return { photo, thumbnail }
+}
+
+function dataUrl(blob: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result as string)
+    reader.onerror = () => reject(new Error('Unable to read photo.'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+type Ticket = { uploadUrl: string; thumbnailUploadUrl: string; uploadId: string } | { uploadUrl: null }
+
+async function putPhoto(url: string, photo: Blob) {
+  const result = await fetch(url, {
     method: 'PUT', body: photo, credentials: 'omit', redirect: 'error',
     headers: { 'Content-Type': 'image/jpeg', 'If-None-Match': '*' },
   })
   if (!result.ok) throw new Error('Photo upload failed. Please try again.')
+}
+
+async function uploadProof(leagueId: string, src: string) {
+  const { photo, thumbnail } = await photoPair(src)
+  const ticket = await request<Ticket>(`/leagues/${leagueId}/uploads`, {
+    size: photo.size, thumbnailSize: thumbnail.size,
+  })
+  if (ticket.uploadUrl === null) {
+    return { photoUrl: await dataUrl(photo), thumbnailUrl: await dataUrl(thumbnail) }
+  }
+  await Promise.all([putPhoto(ticket.uploadUrl, photo), putPhoto(ticket.thumbnailUploadUrl, thumbnail)])
   return { uploadId: ticket.uploadId }
 }

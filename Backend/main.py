@@ -38,7 +38,7 @@ class LimitBody:
         path = scope["path"].rstrip("/")
         limit = 16 * 1024
         if path.endswith("/snipes") and not media_store.enabled():
-            limit = 360 * 1024
+            limit = 900 * 1024  # Local-only Base64 proof + thumbnail and metadata
         elif path == "/api/me/avatar":
             limit = 96 * 1024
         size = dict(scope["headers"]).get(b"content-length", b"0")

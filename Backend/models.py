@@ -108,6 +108,14 @@ class LeagueSnipe(SQLModel, table=True):
     created_at: NaiveDatetime = Field(default_factory=utc_now)
 
 
+class SnipeThumbnail(SQLModel, table=True):
+    """Only paired uploads have a preview. Existing snipes keep their original URL."""
+    __tablename__ = "snipe_thumbnails"
+
+    snipe_id: int = Field(foreign_key="league_snipes.id", primary_key=True)
+    ref: str
+
+
 class Account(SQLModel, table=True):
     __tablename__ = "accounts"
 

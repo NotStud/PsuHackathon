@@ -13,7 +13,8 @@ from sqlmodel import Session, select
 
 from models import MediaTicket, utc_now
 
-MAX_PROOF = 256 * 1024
+MAX_PROOF = 600 * 1024
+MAX_THUMBNAIL = 60 * 1024
 SETTINGS = ("R2_ACCOUNT_ID", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")
 
 
@@ -50,27 +51,37 @@ def download(reference):
     return client().generate_presigned_url("get_object", Params=obj, ExpiresIn=300)
 
 
-def prepare(session, league_id, player_id, size):
+def prepare(session, league_id, player_id, size, thumbnail_size=None):
     if not enabled():
         return {"uploadUrl": None}
     pending = session.exec(select(func.count()).select_from(MediaTicket).where(
-        MediaTicket.owner == player_id, MediaTicket.expires > utc_now())).one()
+        MediaTicket.owner == player_id, MediaTicket.key.startswith("proof/"), MediaTicket.expires > utc_now())).one()
     if pending >= 8:
         raise HTTPException(429, "Too many unfinished uploads. Try again later.")
     token = secrets.token_hex(16)
-    key = f"proof/{league_id}/{player_id}/{token}.jpg"
-    url = client().generate_presigned_url("put_object", Params={
-        **params(key), "ContentLength": size, "ContentType": "image/jpeg", "IfNoneMatch": "*",
-    }, ExpiresIn=180)
-    session.add(MediaTicket(key=key, owner=player_id, size=size, expires=utc_now()+timedelta(minutes=15)))
+    expires = utc_now() + timedelta(minutes=15)
+
+    def issue(folder, length):
+        key = f"{folder}/{league_id}/{player_id}/{token}.jpg"
+        session.add(MediaTicket(key=key, owner=player_id, size=length, expires=expires))
+        return client().generate_presigned_url("put_object", Params={
+            **params(key), "ContentLength": length, "ContentType": "image/jpeg", "IfNoneMatch": "*",
+        }, ExpiresIn=180)
+
+    result = {"uploadUrl": issue("proof", size), "uploadId": token}
+    if thumbnail_size is not None:
+        result["thumbnailUploadUrl"] = issue("thumbnails", thumbnail_size)
     session.commit()
-    return {"uploadUrl": url, "uploadId": token}
+    return result
 
 
-def claim(session, league_id, player_id, token):
-    # The same transaction must save the snipe and consume this one-use ticket.
-    key = f"proof/{league_id}/{player_id}/{token}.jpg"
+def claim(session, league_id, player_id, token, *, thumbnail=False):
+    # The same transaction saves the snipe and consumes both one-use tickets.
+    folder = "thumbnails" if thumbnail else "proof"
+    key = f"{folder}/{league_id}/{player_id}/{token}.jpg"
     ticket = session.exec(select(MediaTicket).where(MediaTicket.key == key).with_for_update()).first()
+    if thumbnail and ticket is None:
+        return None  # Clients from before paired uploads have no second ticket.
     if not ticket or ticket.owner != player_id or ticket.expires <= utc_now():
         raise HTTPException(422, "Invalid or expired photo upload.")
     obj = params(key)
