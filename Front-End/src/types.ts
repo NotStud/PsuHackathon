@@ -33,6 +33,7 @@ export interface League {
   bountyPlayerId: string | null
   /** ISO timestamp when the bounty moves to the next member. */
   bountyEndsAt: string | null
+  myCooldownUntil?: string | null
   memberIds: string[]
 }
 

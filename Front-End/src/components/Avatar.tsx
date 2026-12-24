@@ -1,11 +1,12 @@
 import type { CSSProperties } from 'react'
+import { SnipeImage } from './SnipeImage'
 import type { Rim } from '../rims'
 import type { User } from '../types'
 import { CrownIcon, TargetIcon } from './Icons'
 
 export function Avatar({ user, size = 40, rim }: { user: User; size?: number; rim?: Rim }) {
   const face = user.avatarUrl ? (
-    <img className="avatar" src={user.avatarUrl} width={size} height={size} alt="" />
+    <SnipeImage src={user.avatarUrl} size={size} />
   ) : (
     <span
       className="avatar"

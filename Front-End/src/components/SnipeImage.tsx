@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import { getToken } from '../api'
 
 /** Fetch private proof photos only near the viewport; the browser caches each image. */
-export function SnipeImage({ src }: { src: string }) {
+export function SnipeImage({ src, size }: { src: string; size?: number }) {
   const image = useRef<HTMLImageElement>(null)
   const [loaded, setLoaded] = useState<{ source: string; url: string } | null>(null)
-  const privatePhoto = src.startsWith('/api/leagues/')
+  const privatePhoto = src.startsWith('/api/leagues/') || src.startsWith('/api/players/')
 
   useEffect(() => {
     if (!privatePhoto || !image.current) return
@@ -42,6 +42,6 @@ export function SnipeImage({ src }: { src: string }) {
     }
   }, [src, privatePhoto])
 
-  return <img ref={image} className="feed-photo" loading="lazy" decoding="async"
-    src={privatePhoto ? (loaded?.source === src ? loaded.url : undefined) : src} alt="Snipe proof" />
+  return <img ref={image} className={size ? "avatar" : "feed-photo"} width={size} height={size} loading="lazy" decoding="async"
+    src={privatePhoto ? (loaded?.source === src ? loaded.url : undefined) : src} alt={size ? "" : "Snipe proof"} />
 }

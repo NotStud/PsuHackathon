@@ -52,15 +52,6 @@ export function SnipePage() {
   const leagues = useAsync(getMyLeagues, [])
   // Nothing is preselected: the player picks the league each time they open the camera.
   const league = leagues.data?.find((l) => l.id === params.get('league'))
-  // For the league picker: when this player can shoot again in each league (null = ready).
-  const reloads = useAsync(async () => {
-    if (league) return {}
-    const [user, list] = await Promise.all([getCurrentUser(), getMyLeagues()])
-    const rows = await Promise.all(list.map((l) => getLeaderboard(l.id)))
-    return Object.fromEntries(
-      list.map((l, i) => [l.id, rows[i].find((m) => m.user.id === user.id)?.shooterCooldownUntil ?? null]),
-    ) as Record<string, string | null>
-  }, [league?.id])
   const board = useAsync(
     () => (league ? getLeaderboard(league.id) : Promise.resolve([])),
     [league?.id],
@@ -223,6 +214,7 @@ export function SnipePage() {
 
   // Only before shooting: a shot always belongs to the league it was fired in.
   function chooseLeague(id: string | null) {
+    if (!id) leagues.reload()
     setParams(id ? { league: id } : {}, { replace: true })
     setTargetId(null)
     setError(null)
@@ -273,7 +265,7 @@ export function SnipePage() {
           <p className="muted small">Your shot counts in that league and uses its reload time.</p>
           <ul className="league-picker">
             {leagues.data.map((l) => {
-              const until = reloads.data?.[l.id]
+              const until = l.myCooldownUntil
               return (
                 <li key={l.id}>
                   <button className="league-choice" onClick={() => chooseLeague(l.id)}>
@@ -286,14 +278,13 @@ export function SnipePage() {
                     {until && Date.parse(until) > now ? (
                       <CooldownBadge until={until} kind="reloading" />
                     ) : (
-                      <span className="badge badge-ready">{reloads.loading ? '…' : 'Ready'}</span>
+                      <span className="badge badge-ready">{leagues.loading ? '…' : 'Ready'}</span>
                     )}
                   </button>
                 </li>
               )
             })}
           </ul>
-          {reloads.error && <p className="error small">{reloads.error}</p>}
         </div>
       )}
 

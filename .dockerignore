@@ -1,5 +1,7 @@
 .git
 .venv
+.local-tools
+*.code-workspace
 **/node_modules
 **/dist
 **/__pycache__

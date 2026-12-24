@@ -70,6 +70,8 @@ export async function getLeaderboard(id: string) {
   const board = await request<Member[]>(`/leagues/${id}/leaderboard`)
   return simulating() === 'first' ? asFirstPlace(board, await getCurrentUser()) : board
 }
+export const getActivity = (id: string) =>
+  request<{ last: number; challenges: number; votes: number }>(`/leagues/${id}/feed/activity`)
 export const getFeed = (id: string) => request<Snipe[]>(`/leagues/${id}/feed`)
 export const joinLeague = (joinCode: string) => request<League>('/leagues/join', { joinCode })
 export const createLeague = (name: string, rules: LeagueRules = {}) =>
@@ -118,18 +120,56 @@ export async function submitSnipe(
   crosshair?: string,
   { headshot = false, missed = false, claimHeadshot = false, reason }: ShotClaim = {},
 ): Promise<Snipe> {
-  // Camera object URLs only exist in this browser; persist the image bytes instead.
-  if (photoUrl?.startsWith('blob:')) {
-    const blob = await (await fetch(photoUrl)).blob()
-    photoUrl = await new Promise<string>((resolve, reject) => {
+  const proof = photoUrl ? await uploadProof(leagueId, photoUrl) : {}
+  return request<Snipe>(`/leagues/${leagueId}/snipes`, {
+    targetId: Number(targetId), ...proof, requestId, crosshair, headshot, missed, claimHeadshot,
+    challengeReason: reason,
+  })
+}
+
+// Keep the full camera frame for on-device hit detection only.
+async function compressProof(src: string): Promise<Blob> {
+  const image = new Image()
+  image.src = src
+  await image.decode()
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('Unable to resize photo.')
+  try {
+    for (const [edge, quality] of [[1280, 0.8], [1024, 0.72], [800, 0.62], [640, 0.5]] as const) {
+      const ratio = Math.min(1, edge / Math.max(image.naturalWidth, image.naturalHeight))
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * ratio))
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * ratio))
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height)
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
+      if (blob && blob.size <= 256 * 1024) return blob
+    }
+    throw new Error('Photo is too large. Please retake it.')
+  } finally {
+    canvas.width = canvas.height = 0
+  }
+}
+
+type Ticket = { uploadUrl: string; uploadId: string } | { uploadUrl: null }
+
+async function uploadProof(leagueId: string, src: string) {
+  const photo = await compressProof(src)
+  const ticket = await request<Ticket>(`/leagues/${leagueId}/uploads`, { size: photo.size })
+  if (ticket.uploadUrl === null) {
+    // Local development without an R2 account.
+    const photoUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader()
       reader.onload = () => resolve(reader.result as string)
       reader.onerror = () => reject(new Error('Unable to read photo.'))
-      reader.readAsDataURL(blob)
+      reader.readAsDataURL(photo)
     })
+    return { photoUrl }
   }
-  return request<Snipe>(`/leagues/${leagueId}/snipes`, {
-    targetId: Number(targetId), photoUrl, requestId, crosshair, headshot, missed, claimHeadshot,
-    challengeReason: reason,
+  // A Blob has a known length. The browser adds the signed Content-Length header.
+  const result = await fetch(ticket.uploadUrl, {
+    method: 'PUT', body: photo, credentials: 'omit', redirect: 'error',
+    headers: { 'Content-Type': 'image/jpeg', 'If-None-Match': '*' },
   })
+  if (!result.ok) throw new Error('Photo upload failed. Please try again.')
+  return { uploadId: ticket.uploadId }
 }

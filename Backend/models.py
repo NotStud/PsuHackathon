@@ -6,13 +6,23 @@ from pydantic import NaiveDatetime
 def utc_now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
+class MediaTicket(SQLModel, table=True):
+    """Unclaimed uploads and retired objects, both safe to remove after expiry."""
+    __tablename__ = "media_tickets"
+
+    key: str = Field(primary_key=True)
+    owner: int = Field(index=True)
+    size: int
+    expires: NaiveDatetime = Field(index=True)
+
+
 # Registered players
 class Player(SQLModel, table=True):
     __tablename__ = "players"
 
     id: int | None = Field(default=None, primary_key=True)
     display_name: str
-    avatar_url: str | None = None  # small JPEG data URL, served by GET /api/players/{id}/avatar
+    avatar_url: str | None = None  # R2 reference or small local JPEG, served by GET /api/players/{id}/avatar
 
 
 # Individual game sessions

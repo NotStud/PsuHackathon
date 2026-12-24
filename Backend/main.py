@@ -1,32 +1,94 @@
-
-from contextlib import asynccontextmanager
-from typing import Annotated
+import asyncio
+import logging
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import FastAPI, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import update
-from sqlmodel import Session, SQLModel, select
+from sqlmodel import Session, select
+from starlette.middleware.gzip import GZipMiddleware
 
-from database import create_db_and_tables, get_session
+import media_store
+from database import create_db_and_tables, engine, get_session
 from models import Player, Game, GamePlayer
 from league_api import router
 from auth import router as auth_router, current_player
 
 
+async def cleanup_media():
+    while True:
+        try:
+            await asyncio.to_thread(media_store.cleanup, engine)
+        except Exception:
+            logging.exception("Media cleanup failed, will retry")
+        await asyncio.sleep(300)
+
+
+class LimitBody:
+    """Cap incoming bytes before JSON decoding, including chunked requests."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope["path"].rstrip("/")
+        limit = 16 * 1024
+        if path.endswith("/snipes") and not media_store.enabled():
+            limit = 360 * 1024
+        elif path == "/api/me/avatar":
+            limit = 96 * 1024
+        size = dict(scope["headers"]).get(b"content-length", b"0")
+        if not size.isdigit() or len(size) > 10 or int(size) > limit:
+            return await JSONResponse({"detail": "Request too large."}, 413)(scope, receive, send)
+
+        async def bounded():
+            nonlocal limit
+            message = await receive()
+            limit -= len(message.get("body", b""))
+            if limit < 0:
+                raise HTTPException(413, "Request too large.")
+            return message
+
+        await self.app(scope, bounded, send)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    use_r2 = media_store.enabled()
     create_db_and_tables()
-    yield
+    worker = asyncio.create_task(cleanup_media()) if use_r2 else None
+    try:
+        yield
+    finally:
+        if worker:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(auth_router)
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
+app.add_middleware(LimitBody)
 app.include_router(router)
+
+
+class BuiltAssets(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            # Vite includes a content hash in bundled filenames, including the camera WASM.
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 UI_DIR = Path(__file__).resolve().parent.parent / "Front-End" / "dist"
 if (UI_DIR / "assets").is_dir():
-    app.mount("/assets", StaticFiles(directory=UI_DIR / "assets"), name="assets")
+    app.mount("/assets", BuiltAssets(directory=UI_DIR / "assets"), name="assets")
 
 SessionDep = Annotated[Session, Depends(get_session)]
 
@@ -54,7 +116,7 @@ def create_player(name: str, session: SessionDep):
 
 @app.get("/players", dependencies=[Depends(current_player)])
 def get_players(session: SessionDep):
-    return session.exec(select(Player)).all()
+    return [dict(id=i, display_name=name) for i, name in session.exec(select(Player.id, Player.display_name))]
 
 
 @app.post("/games", dependencies=[Depends(current_player)])

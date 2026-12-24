@@ -4,6 +4,8 @@ Features adjustable league settings, bounty rotations, 1st-place and headshot bo
 challenges settled by league vote.
 """
 
+import media_store
+from collections import Counter
 import base64
 import binascii
 import secrets
@@ -15,8 +17,8 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field as InputField
 from sqlalchemy import delete
 from sqlmodel import Session, not_, or_, select
-from sqlalchemy import case
-from sqlalchemy.orm import defer, load_only
+from sqlalchemy import case, func
+from sqlalchemy.orm import defer
 
 router = APIRouter(prefix="/api")
 
@@ -73,7 +75,8 @@ class JoinInput(BaseModel):
 
 class SnipeInput(BaseModel):
     targetId: int
-    photoUrl: Optional[str] = InputField(default=None, max_length=5_000_000)
+    photoUrl: Optional[str] = InputField(default=None, max_length=350_000)
+    uploadId: str | None = InputField(default=None, pattern="^[0-9a-f]{32}$")
     requestId: Optional[str] = InputField(default=None, max_length=100)
     crosshair: Optional[str] = InputField(default=None, max_length=40, pattern=r"^[a-z0-9-]+:[a-z0-9-]+$")
     headshot: bool = False  # the app saw the crosshair on the target's head
@@ -144,7 +147,7 @@ def upheld_miss_ids():
 
 def valid_snipes(league: League):
     """Snipes that count: not reversed, and not a miss unless the league voted it a hit."""
-    return select(LeagueSnipe).where(LeagueSnipe.league_id == league.id, LeagueSnipe.id.not_in(reversed_ids()),
+    return select(LeagueSnipe).options(defer(LeagueSnipe.photo_url)).where(LeagueSnipe.league_id == league.id, LeagueSnipe.id.not_in(reversed_ids()),
                                      or_(not_(LeagueSnipe.missed), LeagueSnipe.id.in_(upheld_miss_ids())))
 
 
@@ -181,7 +184,7 @@ def refresh_timers(league: League, player_ids, session: Session):
         session.add(member)
 
 
-def compute_league_scores_and_points(league: League, session: Session, *, persist=True):
+def compute_league_scores_and_points(league: League, session: Session, *, persist=True, counts=None, point_ids=None):
     """
     Chronologically evaluates all valid snipes to calculate individual member scores
     and award bonus points (bounty + king). Reversals dynamically update points.
@@ -192,35 +195,42 @@ def compute_league_scores_and_points(league: League, session: Session, *, persis
     scores = {m.player_id: 0 for m in members}
     member_ids = sorted(scores)
 
-    snipes = session.exec(
-        # Scoring never needs historical image payloads.
-        select(LeagueSnipe)
-        .options(load_only(LeagueSnipe.id, LeagueSnipe.shooter_id, LeagueSnipe.target_id,
-                           LeagueSnipe.created_at, LeagueSnipe.headshot, LeagueSnipe.missed))
-        .where(LeagueSnipe.league_id == league.id)
-        .order_by(LeagueSnipe.created_at.asc(), LeagueSnipe.id.asc())
-    ).all()
-
-    if not snipes:
-        return {m.player_id: m.score for m in members}, {}
-
-    # Challenges that passed: reversed snipes count for nothing, upheld headshot claims get the bonus.
-    passed = session.exec(
+    # Merge two chronological cursors so even approved challenges stay bounded in memory.
+    passed = iter(session.exec(
         select(Challenge.snipe_id, Challenge.kind, Challenge.headshot)
         .join(LeagueSnipe)
         .where(LeagueSnipe.league_id == league.id, Challenge.status == "approved")
-    ).all()
-    reversed_snipe_ids = {snipe_id for snipe_id, kind, _ in passed if kind == "reverse"}
-    no_headshot_ids = {snipe_id for snipe_id, kind, _ in passed if kind == "no-headshot"}
-    headshot_ids = {snipe_id for snipe_id, kind, headshot in passed
-                    if kind == "headshot" or headshot} - no_headshot_ids
-    upheld_miss_ids = {snipe_id for snipe_id, kind, _ in passed if kind == "hit"}
+        .order_by(LeagueSnipe.created_at, LeagueSnipe.id)
+        .execution_options(yield_per=256)
+    ))
+    decision = next(passed, None)
 
+    # Stream narrow rows, without keeping an ORM object and a points entry per historical hit.
+    snipes = session.exec(
+        select(LeagueSnipe.id, LeagueSnipe.shooter_id, LeagueSnipe.target_id,
+               LeagueSnipe.created_at, LeagueSnipe.headshot, LeagueSnipe.missed)
+        .where(LeagueSnipe.league_id == league.id)
+        .order_by(LeagueSnipe.created_at, LeagueSnipe.id)
+        .execution_options(yield_per=256)
+    )
     snipe_points = {}
+    any_hits = False
     for hit in snipes:
-        if hit.id in reversed_snipe_ids or (hit.missed and hit.id not in upheld_miss_ids):
-            snipe_points[hit.id] = 0
+        any_hits = True
+        keep = point_ids is None or hit.id in point_ids
+        approved = set()
+        while decision is not None and decision.snipe_id == hit.id:
+            approved.add(decision.kind)
+            if decision.headshot:
+                approved.add("headshot")
+            decision = next(passed, None)
+        if "reverse" in approved or (hit.missed and "hit" not in approved):
+            if keep:
+                snipe_points[hit.id] = 0
             continue
+        if counts is not None:
+            counts[0][hit.shooter_id] += 1
+            counts[1][hit.target_id] += 1
 
         shooter_id = hit.shooter_id
         target_id = hit.target_id
@@ -243,12 +253,16 @@ def compute_league_scores_and_points(league: League, session: Session, *, persis
             pts += league.bounty_bonus_points
         if is_king:
             pts += league.king_bonus_points
-        if (hit.headshot and hit.id not in no_headshot_ids) or hit.id in headshot_ids:
+        if "no-headshot" not in approved and (hit.headshot or "headshot" in approved):
             pts += league.headshot_bonus_points
 
-        snipe_points[hit.id] = pts
+        if keep:
+            snipe_points[hit.id] = pts
         scores[shooter_id] += pts
         scores[target_id] -= 1  # Penalty for getting sniped
+
+    if not any_hits:
+        return {m.player_id: m.score for m in members}, {}
 
     # Read endpoints must not write scores or hold member row locks.
     if persist:
@@ -384,9 +398,10 @@ def me(player: PlayerDep):
 @router.get("/leagues")
 def leagues(session: SessionDep, player: PlayerDep):
     rows = session.exec(
-        select(League).join(LeagueMember).where(LeagueMember.player_id == player.id)
+        select(League, LeagueMember.cooldown_until).join(LeagueMember).where(LeagueMember.player_id == player.id)
     ).all()
-    return [league_json(row, session) for row in rows]
+    return [dict(league_json(row, session), myCooldownUntil=until.isoformat()+"Z" if until else None)
+            for row, until in rows]
 
 
 @router.post("/leagues")
@@ -445,7 +460,7 @@ def remove_member(league_id: int, member_id: int, session: SessionDep, player: P
         raise HTTPException(404, "That player isn't in this league.")
     session.delete(member)
     session.flush()
-    compute_league_scores_and_points(league, session)
+    compute_league_scores_and_points(league, session, point_ids=set())
     session.commit()
     return league_json(league, session)
 
@@ -460,7 +475,7 @@ def leave_league(league_id: int, session: SessionDep, player: PlayerDep):
     session.exec(select(League).where(League.id == league_id).with_for_update()).one()
     session.delete(session.get(LeagueMember, (league_id, player.id)))
     session.flush()
-    compute_league_scores_and_points(league, session)
+    compute_league_scores_and_points(league, session, point_ids=set())
     session.commit()
     return {"left": str(league_id)}
 
@@ -473,6 +488,11 @@ def delete_league(league_id: int, session: SessionDep, player: PlayerDep):
     if league_owner_id(league, session) != player.id:
         raise HTTPException(403, "Only the league creator can delete the league.")
     session.exec(select(League).where(League.id == league_id).with_for_update()).one()
+    # Queue only object references, never load old Base64 photos during deletion.
+    for ref in session.exec(select(LeagueSnipe.photo_url).where(
+            LeagueSnipe.league_id == league_id, LeagueSnipe.photo_url.startswith("r2:"))
+            .execution_options(yield_per=256)):
+        media_store.retire(session, ref)
     snipe_ids = select(LeagueSnipe.id).where(LeagueSnipe.league_id == league_id)
     challenge_ids = select(Challenge.id).where(Challenge.snipe_id.in_(snipe_ids))
     # Children first, so no foreign key is left pointing at a deleted row.
@@ -538,10 +558,9 @@ def fire_shot(league_id: int, body: ShotInput, session: SessionDep, player: Play
 @router.get("/leagues/{league_id}/leaderboard")
 def leaderboard(league_id: int, session: SessionDep, player: PlayerDep):
     league = require_league(league_id, player, session)
-    scores, _ = compute_league_scores_and_points(league, session, persist=False)
-
-    valid_hits = session.exec(valid_snipes(league).options(
-        load_only(LeagueSnipe.shooter_id, LeagueSnipe.target_id))).all()
+    fired, received = Counter(), Counter()
+    scores, _ = compute_league_scores_and_points(league, session, persist=False,
+                                                 counts=(fired, received), point_ids=set())
 
     rows = session.exec(
         select(LeagueMember, Player)
@@ -559,8 +578,8 @@ def leaderboard(league_id: int, session: SessionDep, player: PlayerDep):
         dict(
             user=user_json(user),
             points=scores.get(member.player_id, 0),
-            snipes=sum(h.shooter_id == user.id for h in valid_hits),
-            timesSniped=sum(h.target_id == user.id for h in valid_hits),
+            snipes=fired[user.id],
+            timesSniped=received[user.id],
             cooldownUntil=member.out_until.isoformat() + "Z"
             if member.out_until and member.out_until > now else None,
             shooterCooldownUntil=member.cooldown_until.isoformat() + "Z"
@@ -575,7 +594,6 @@ def leaderboard(league_id: int, session: SessionDep, player: PlayerDep):
 @router.get("/leagues/{league_id}/feed")
 def feed(league_id: int, session: SessionDep, player: PlayerDep):
     league = require_league(league_id, player, session)
-    scores, hit_pts = compute_league_scores_and_points(league, session, persist=False)
 
     # Return only photo presence; image bytes are fetched separately and cached.
     hit_rows = session.exec(
@@ -590,6 +608,7 @@ def feed(league_id: int, session: SessionDep, player: PlayerDep):
     hits = [hit for hit, _, _ in hit_rows]
     if not hits:
         return []
+    _, hit_pts = compute_league_scores_and_points(league, session, persist=False, point_ids={h.id for h in hits})
     challenges = session.exec(select(Challenge).where(
         Challenge.snipe_id.in_([hit.id for hit in hits])).order_by(Challenge.id)).all()
     by_hit = {}
@@ -625,6 +644,8 @@ def snipe_photo(league_id: int, snipe_id: int, request: Request, session: Sessio
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=headers)
     photo = session.exec(select(LeagueSnipe.photo_url).where(LeagueSnipe.id == snipe_id)).one()
+    if photo.startswith("r2:"):
+        return RedirectResponse(media_store.download(photo), headers={"Cache-Control": "private, no-store"})
     if photo.startswith("https://"):
         return RedirectResponse(photo, headers=headers)
     header, separator, payload = photo.partition(",")
@@ -636,6 +657,29 @@ def snipe_photo(league_id: int, snipe_id: int, request: Request, session: Sessio
     except (binascii.Error, ValueError):
         raise HTTPException(422, "The snipe photo could not be read.") from None
     return Response(image, media_type=media_type, headers=headers)
+
+
+class UploadInput(BaseModel):
+    size: int = InputField(ge=3, le=media_store.MAX_PROOF)
+
+
+@router.post("/leagues/{league_id}/uploads")
+def prepare_photo(league_id: int, body: UploadInput, session: SessionDep, player: PlayerDep):
+    require_league(league_id, player, session)
+    return media_store.prepare(session, league_id, player.id, body.size)
+
+
+@router.get("/leagues/{league_id}/feed/activity")
+def activity(league_id: int, session: SessionDep, player: PlayerDep):
+    """Check the visible feed for changes without replaying the entire score history."""
+    require_league(league_id, player, session)
+    recent = select(LeagueSnipe.id).where(LeagueSnipe.league_id == league_id).order_by(
+        LeagueSnipe.created_at.desc(), LeagueSnipe.id.desc()).limit(100).subquery()
+    last, challenges, votes = session.exec(select(
+        func.max(recent.c.id), func.count(func.distinct(Challenge.id)), func.count(ChallengeVote.voter_id)
+    ).select_from(recent).outerjoin(Challenge, Challenge.snipe_id == recent.c.id)
+      .outerjoin(ChallengeVote, (ChallengeVote.challenge_id == Challenge.id) & ChallengeVote.approve)).one()
+    return dict(last=last or 0, challenges=challenges, votes=votes)
 
 
 @router.post("/leagues/{league_id}/snipes")
@@ -658,7 +702,7 @@ def submit_snipe(league_id: int, body: SnipeInput, session: SessionDep, player: 
         if existing:
             if existing.target_id != body.targetId:
                 raise HTTPException(409, "Request ID was already used for another target.")
-            scores, hit_pts = compute_league_scores_and_points(league, session)
+            _, hit_pts = compute_league_scores_and_points(league, session, point_ids={existing.id})
             return snipe_json(existing, session, hit_pts.get(existing.id, 0), player.id)
 
     shooter = session.get(LeagueMember, (league_id, player.id))
@@ -686,8 +730,14 @@ def submit_snipe(league_id: int, body: SnipeInput, session: SessionDep, player: 
             raise HTTPException(409, "That player is currently immune to snipes.")
 
     photo = body.photoUrl
-    if photo and not photo.startswith(("data:image/", "https://")):
-        raise HTTPException(422, "Photo must be an image data URL or HTTPS URL.")
+    if body.uploadId:
+        if photo is not None:
+            raise HTTPException(422, "Send only one proof photo.")
+        photo = media_store.claim(session, league_id, player.id, body.uploadId)
+    elif photo is not None:
+        if media_store.enabled():
+            raise HTTPException(422, "Please refresh the app and upload the photo directly.")
+        media_store.decode(photo, media_store.MAX_PROOF)
     reason = (body.challengeReason or "").strip()  # optional
     claim_headshot = body.claimHeadshot and not body.headshot  # the app already saw a headshot
 
@@ -725,7 +775,7 @@ def submit_snipe(league_id: int, body: SnipeInput, session: SessionDep, player: 
         session.flush()
 
     # Recalculate scores and hit values
-    scores, hit_pts = compute_league_scores_and_points(league, session)
+    _, hit_pts = compute_league_scores_and_points(league, session, point_ids={hit.id})
     # Serialize before commit expires ORM objects and forces another image fetch.
     result = snipe_json(hit, session, hit_pts.get(hit.id, 0), player.id)
     session.commit()
@@ -757,7 +807,7 @@ def challenge_snipe(league_id: int, snipe_id: int, body: ChallengeInput, session
     if existing:
         if existing.status == "rejected":
             raise HTTPException(409, "This challenge was already voted down.")
-        _, hit_pts = compute_league_scores_and_points(league, session)
+        _, hit_pts = compute_league_scores_and_points(league, session, point_ids={hit.id})
         return snipe_json(hit, session, hit_pts.get(hit.id, 0), player.id)
     if any(c.kind == "reverse" and c.status == "approved" for c in challenges):
         raise HTTPException(409, "This snipe was already reversed.")
@@ -771,7 +821,7 @@ def challenge_snipe(league_id: int, snipe_id: int, body: ChallengeInput, session
 
     session.add(Challenge(snipe_id=snipe_id, kind=kind, challenger_id=player.id, reason=body.reason.strip()))
     session.flush()
-    _, hit_pts = compute_league_scores_and_points(league, session)
+    _, hit_pts = compute_league_scores_and_points(league, session, point_ids={hit.id})
     session.commit()
     return snipe_json(hit, session, hit_pts.get(hit.id, 0), player.id)
 
@@ -815,6 +865,6 @@ def vote_on_challenge(league_id: int, challenge_id: int, session: SessionDep, pl
         refresh_timers(league, (hit.target_id, hit.shooter_id), session)
         session.flush()
 
-    _, hit_pts = compute_league_scores_and_points(league, session)
+    _, hit_pts = compute_league_scores_and_points(league, session, point_ids={hit.id})
     session.commit()
     return snipe_json(hit, session, hit_pts.get(hit.id, 0), player.id)

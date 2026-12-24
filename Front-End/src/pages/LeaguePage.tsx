@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
-  challengeSnipe, deleteLeague, getFeed, getLeaderboard, getLeague, leaveLeague, removeMember, updateLeagueRules,
+  challengeSnipe, deleteLeague, getActivity, getFeed, getLeaderboard, getLeague, leaveLeague, removeMember, updateLeagueRules,
   voteOnChallenge,
 } from '../api'
 import { getCurrentUser } from '../api'
@@ -39,12 +39,26 @@ export function LeaguePage() {
   const { reload: reloadBoard } = board
   const { reload: reloadFeed } = feed
   useEffect(() => {
-    if (!voting) return
-    const id = setInterval(() => {
-      if (document.visibilityState === 'visible') { reloadBoard(); reloadFeed() }
-    }, 5000)
-    return () => clearInterval(id)
-  }, [voting, reloadBoard, reloadFeed])
+    if (!voting || !feed.data || feed.loading || board.loading) return
+    const last = Math.max(...feed.data.map((s) => Number(s.id)))
+    const challenges = feed.data.flatMap((s) => s.challenges)
+    const votes = challenges.reduce((sum, c) => sum + c.yesVotes, 0)
+    let active = true
+    let busy = false
+    const id = setInterval(async () => {
+      if (document.visibilityState !== 'visible' || busy) return
+      busy = true
+      try {
+        const current = await getActivity(leagueId)
+        if (active && (current.last !== last || current.votes !== votes || current.challenges !== challenges.length)) {
+          reloadBoard()
+          reloadFeed()
+        }
+      } catch { /* A transient failure can wait for the next poll. */ }
+      finally { busy = false }
+    }, 15000)
+    return () => { active = false; clearInterval(id) }
+  }, [voting, leagueId, feed.data, feed.loading, board.loading, reloadBoard, reloadFeed])
 
   if (league.error) return <p className="error">{league.error}</p>
 
