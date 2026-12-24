@@ -14,7 +14,7 @@ const BRAND = 'SNIPED'
 // Match trigger_camera/killcam.js so the download looks like the in-app kill cam.
 const LEAD_S = 2
 const SLOW_RATE = 0.2
-const MAX_SIDE = 720
+const MAX_SIDE = 1080
 const VIDEO_TYPES = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
 const AUDIO_VIDEO_TYPES = [
   'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm',

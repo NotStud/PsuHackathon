@@ -102,3 +102,60 @@ Startup adds the shooter cooldown, bonus settings, round timestamp, and request
 ID columns to existing tables using additive `ADD COLUMN IF NOT EXISTS`
 statements. Existing leagues default to no extra shooter cooldown or bonuses;
 new league requests can configure them. Challenges use `snipe_challenges`.
+
+## Private Cloudflare R2 storage on Render
+
+Keep the existing Render Docker service and Supabase DATABASE_URL. No separate API host is needed.
+The app creates the media_tickets and snipe_thumbnails tables at startup. PostgreSQL needs the same table creation and
+RLS permissions as the other tables. Use a separate test bucket for staging.
+
+1. [Create a private Standard R2 bucket](https://developers.cloudflare.com/r2/buckets/create-buckets/).
+   Leave public access disabled. Do not apply a general expiration rule to the bucket.
+2. Under the bucket settings, paste the contents of [r2-cors.json](r2-cors.json) into
+   [CORS policy](https://developers.cloudflare.com/r2/buckets/cors/). Add the exact Render preview
+   origin or http://127.0.0.1:5173 only to a test bucket if needed.
+3. Create [R2 S3 credentials](https://developers.cloudflare.com/r2/api/tokens/) with Object Read & Write
+   scoped to that bucket. Use the default jurisdiction and the Access Key ID and Secret Access Key.
+4. Deploy this code to Render, then set these four variables together in the service's Environment
+   settings and redeploy. Never put credentials in Git, frontend variables, chat or screenshots.
+   Keep DATABASE_URL in place. Refresh old browser tabs after enabling R2.
+
+       R2_ACCOUNT_ID=<32-character Cloudflare account ID>
+       R2_BUCKET=<bucket name>
+       R2_ACCESS_KEY_ID=<S3 access key ID>
+       R2_SECRET_ACCESS_KEY=<S3 secret access key>
+
+5. Use a test league and the browser Network tab. A photo should produce a small POST to /uploads,
+   two binary PUTs directly to R2 (up to 600 KiB for the photo and 60 KiB for its preview),
+   then a small POST to /snipes containing one uploadId. New posts fetch the preview on scroll
+   and fetch the full photo when opened. Older posts use their existing photo for both views.
+   Check that a league member can view the photo via a redirect, and an outsider cannot.
+   Keep signed URLs private. They grant temporary access to one object.
+   Check the Render logs, R2 usage and Supabase egress after a test session.
+
+With all four variables absent, development uses bounded inline images in the configured database.
+Partial configuration fails startup. Once you have R2 references, keep R2 configured to read them.
+The application never falls back to database uploads on an R2 error. JPEG proof uploads have a
+3-minute write URL, 15-minute claim window and up to eight pending shots per player.
+The server checks size, MIME and JPEG prefix, not full image validity. Profile photos go through
+the server (64 KiB maximum decoded) and are stored in the same bucket. Downloads use 5-minute
+signed URLs. Every five minutes while running the server removes up to 50 expired tickets and their
+objects, including abandoned previews and proofs, replaced avatars and deleted league photos. There is no automatic
+expiration of active proofs. Keep an eye on usage and set provider alerts.
+
+### Optional migration of existing inline photos
+
+Back up the database first. Deploy the R2-enabled app and verify a new photo before applying.
+From the repo root in a trusted environment with the target DATABASE_URL and matching R2 settings,
+run the following using the project Python interpreter. Verify the target database before applying.
+The first command only reports counts and candidate IDs.
+
+    python Backend/migrate_media.py
+    python Backend/migrate_media.py --apply --limit 25
+
+Repeat small batches until the dry run reports zero. Each batch handles up to the limit per table.
+Old HTTPS references are untouched. Each inline image is copied and read back to check MIME type and
+SHA-256 before committing its reference, one row at a time. This uses database egress once for the copy.
+Interrupted copies or failed verification may leave unreferenced objects under backfill/. Check database
+references before manually removing them. Never delete the bucket to roll back. Restoring an earlier
+database backup also rolls back game changes made since that backup.

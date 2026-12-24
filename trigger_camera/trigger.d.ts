@@ -9,7 +9,8 @@ export class FlickTrigger {
   threshold: number
   hasSensor: boolean
   static requestPermission(): Promise<void>
-  arm(): void
+  arm(motionEnabled?: boolean): void
+  takePhoto(): void
   disarm(): void
   destroy(): void
 }

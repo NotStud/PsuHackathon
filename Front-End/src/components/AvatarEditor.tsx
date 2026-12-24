@@ -19,7 +19,11 @@ function shrink(file: File): Promise<string> {
         image, (image.naturalWidth - side) / 2, (image.naturalHeight - side) / 2, side, side, 0, 0, SIZE, SIZE,
       )
       URL.revokeObjectURL(url)
-      resolve(canvas.toDataURL('image/jpeg', 0.85))
+      for (const quality of [0.85, 0.75, 0.65, 0.5]) {
+        const url = canvas.toDataURL('image/jpeg', quality)
+        if (url.length <= 40 * 1024 * 4 / 3) return resolve(url)
+      }
+      reject(new Error('Unable to shrink this profile photo.'))
     }
     image.onerror = () => {
       URL.revokeObjectURL(url)

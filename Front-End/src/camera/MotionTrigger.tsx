@@ -1,14 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { DEFAULT_THRESHOLD, FlickTrigger, type FireInfo } from '../../../trigger_camera/trigger.js'
 import { unlockAudio } from './feedback'
+import { CameraIcon } from '../components/Icons'
 
-/**
- * Flick-only trigger. One Start tap is needed because iOS only grants motion access
- * (and sound) from a tap; after that, a flick of the phone is the only way to shoot.
- */
-export function MotionTrigger({ started, onStart, armed, onFire }: {
+/** Start enables the shutter even if motion permission is unavailable. */
+export function MotionTrigger({ started, motion, onStart, armed, onFire }: {
   started: boolean
-  onStart: () => void
+  motion: boolean
+  onStart: (allowMotion: boolean) => void
   armed: boolean
   onFire: (info: FireInfo) => void
 }) {
@@ -16,7 +15,7 @@ export function MotionTrigger({ started, onStart, armed, onFire }: {
   const fireRef = useRef(onFire)
   const [threshold, setThreshold] = useState(DEFAULT_THRESHOLD)
   const [strength, setStrength] = useState(0)
-  const [error, setError] = useState<string | null>(null)
+  const [starting, setStarting] = useState(false)
   const [sensor, setSensor] = useState(false)
   useEffect(() => { fireRef.current = onFire }, [onFire])
 
@@ -30,53 +29,59 @@ export function MotionTrigger({ started, onStart, armed, onFire }: {
   }, [])
 
   useEffect(() => {
+    if (triggerRef.current) triggerRef.current.threshold = threshold
+  }, [threshold])
+
+  useEffect(() => {
     const trigger = triggerRef.current
-    if (!trigger) return
-    trigger.threshold = threshold
-    if (started && armed) trigger.arm()
-    else trigger.disarm()
-  }, [started, armed, threshold])
+    if (started && armed) trigger?.arm(motion)
+    else trigger?.disarm()
+  }, [started, armed, motion])
 
   async function start() {
-    setError(null)
-    try {
-      // Both must be kicked off inside the tap, before any await, for iOS.
-      const permission = FlickTrigger.requestPermission()
-      unlockAudio()
-      if (!window.isSecureContext || typeof DeviceMotionEvent === 'undefined') {
-        throw new Error('Motion needs HTTPS and a phone with a motion sensor.')
-      }
-      await permission
-      onStart()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to enable motion.')
-    }
+    if (starting || !armed) return
+    setStarting(true)
+    // Both prompts have to originate in a user gesture on iOS.
+    const permission = FlickTrigger.requestPermission()
+    unlockAudio()
+    const granted = await permission.then(() => true, () => false)
+    setStarting(false)
+    onStart(granted && window.isSecureContext && typeof DeviceMotionEvent !== 'undefined')
   }
 
   if (!started) {
     return (
       <div className="motion-trigger">
-        <button className="button button-primary button-block start-button" disabled={!armed} onClick={() => void start()}>
-          Start
+        <button type="button" className="button button-primary button-block start-button"
+          disabled={!armed || starting} onClick={() => void start()}>
+          {starting ? 'Starting...' : 'Start'}
         </button>
-        {error && <p role="alert">{error}</p>}
       </div>
     )
   }
 
-  const full = strength >= threshold
+  const flick = motion && sensor
   return (
-    <div className="motion-trigger">
-      <p role="status">{!sensor ? 'Waiting for motion sensor… Allow Motion & Orientation.' : armed ? 'Flick the phone up or down to shoot' : 'Trigger paused'}</p>
-      <label>Sensitivity: {threshold}°/s
-        <input aria-label="Flick threshold" type="range" min={20} max={360} value={threshold}
-          onChange={(e) => setThreshold(Number(e.target.value))} />
-      </label>
-      {/* Shows the exact value the trigger checks, so a full red bar always fires. */}
-      <div className="flick-meter" aria-label="Flick strength">
-        <div className={full ? 'hot' : undefined} style={{ width: `${Math.min(100, strength / threshold * 100)}%` }} />
+    <div className="motion-trigger trigger-controls">
+      <div>
+        <p role="status">{!armed ? 'Trigger paused' : flick ? 'Tap or flick to shoot' : 'Tap to take a photo'}</p>
+        {flick && (
+          <>
+            <label>Sensitivity: {threshold}&deg;/s
+              <input aria-label="Flick threshold" type="range" min={20} max={360} value={threshold}
+                onChange={(e) => setThreshold(Number(e.target.value))} />
+            </label>
+            <div className="flick-meter" aria-label="Flick strength">
+              <div className={strength >= threshold ? 'hot' : undefined}
+                style={{ width: `${Math.min(100, strength / threshold * 100)}%` }} />
+            </div>
+          </>
+        )}
       </div>
-      {error && <p role="alert">{error}</p>}
+      <button type="button" className="photo-shutter" aria-label="Take photo" disabled={!armed}
+        onClick={() => triggerRef.current?.takePhoto()}>
+        <CameraIcon width={30} height={30} aria-hidden />
+      </button>
     </div>
   )
 }

@@ -41,7 +41,7 @@ export function CameraView({ ref, onReady, zoom = 1 }: {
     const video = videoRef.current
     if (!video) return
     let cancelled = false
-    const rig = new CameraRig(video)
+    const rig = new CameraRig(video, { frameWidth: 1920, bufferFrames: 7 })
     rigRef.current = rig
     rig.start().catch((err: unknown) => {
       if (cancelled) return
@@ -78,7 +78,7 @@ export function CameraView({ ref, onReady, zoom = 1 }: {
       if (!rig || !recording.current) return null
       recording.current = false
       // Grab the pre-flick frame first: stopping the recording releases the buffer.
-      const photo = rig.frameAt(steadyAt).toDataURL('image/jpeg', 0.85)
+      const photo = rig.frameAt(steadyAt).toDataURL('image/jpeg', 0.92)
       // Read the start time now: re-arming during the post-roll starts a new recording.
       const startedAt = rig.recordingStartedAt
       const zoom = rig.digitalZoom

@@ -36,14 +36,14 @@ const personCheck = () => import('../camera/personCheck')
  * Full-screen, camera-first snipe flow, opened only from the red button in the tab bar.
  * The player first picks the league they're sniping in (so the shot uses that league's
  * reload time), while the camera warms up behind. One Start tap arms the flick trigger
- * (and starts recording), a flick takes the shot, and choosing *who* you hit happens
+ * (and starts recording), a tap or flick takes the shot, and choosing *who* you hit happens
  * after, over the kill cam and hit photo.
  */
 export function SnipePage() {
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const cameraRef = useRef<CameraHandle>(null)
-  const capturing = useRef(false)
+  const [capturing, setCapturing] = useState(false)
   const [cameraReady, setCameraReady] = useState(false)
 
   const [crosshair] = useCrosshair()
@@ -52,21 +52,13 @@ export function SnipePage() {
   const leagues = useAsync(getMyLeagues, [])
   // Nothing is preselected: the player picks the league each time they open the camera.
   const league = leagues.data?.find((l) => l.id === params.get('league'))
-  // For the league picker: when this player can shoot again in each league (null = ready).
-  const reloads = useAsync(async () => {
-    if (league) return {}
-    const [user, list] = await Promise.all([getCurrentUser(), getMyLeagues()])
-    const rows = await Promise.all(list.map((l) => getLeaderboard(l.id)))
-    return Object.fromEntries(
-      list.map((l, i) => [l.id, rows[i].find((m) => m.user.id === user.id)?.shooterCooldownUntil ?? null]),
-    ) as Record<string, string | null>
-  }, [league?.id])
   const board = useAsync(
     () => (league ? getLeaderboard(league.id) : Promise.resolve([])),
     [league?.id],
   )
 
-  const [started, setStarted] = useState(false)
+  const [triggerMode, setTriggerMode] = useState<'idle' | 'manual' | 'motion'>('idle')
+  const started = triggerMode !== 'idle'
   // Zoom in on far-away targets (also gives hit detection more pixels of them).
   const [zoom, setZoom] = useState(1)
   const [shot, setShot] = useState<Shot | null>(null)
@@ -123,7 +115,7 @@ export function SnipePage() {
   const canSend = check !== 'checking' && (!missed || claimHit)
 
   const canShoot =
-    cameraReady && Boolean(league) && !board.loading && !board.error && Boolean(me.data) && !shot && !reloadUntil
+    cameraReady && Boolean(league) && !board.loading && !board.error && Boolean(me.data) && !shot && !capturing && !reloadUntil
 
   // Fetch the person-detection model while the player is still aiming.
   useEffect(() => { personCheck().then((m) => m.preloadPersonCheck()).catch(() => {}) }, [])
@@ -136,8 +128,8 @@ export function SnipePage() {
   }, [started, canShoot])
 
   async function shoot(fired: FireInfo) {
-    if (!canShoot || capturing.current) return
-    capturing.current = true
+    if (!canShoot || !started) return
+    setCapturing(true)
     setError(null)
     bang(look?.sound)
     setFlash(true)
@@ -169,7 +161,7 @@ export function SnipePage() {
       )
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to capture photo.')
-    } finally { capturing.current = false }
+    } finally { setCapturing(false) }
   }
 
   async function confirm() {
@@ -218,15 +210,17 @@ export function SnipePage() {
   // Throw the shot away and go back to the plain preview; Start re-arms.
   function backToStart() {
     reset()
-    setStarted(false)
+    setTriggerMode('idle')
   }
 
   // Only before shooting: a shot always belongs to the league it was fired in.
   function chooseLeague(id: string | null) {
+    cameraRef.current?.discardRecording()
+    if (!id) leagues.reload()
     setParams(id ? { league: id } : {}, { replace: true })
     setTargetId(null)
     setError(null)
-    setStarted(false)
+    setTriggerMode('idle')
   }
 
   const pinch = usePinchZoom(zoom, setZoom, !shot)
@@ -255,7 +249,7 @@ export function SnipePage() {
         {league && (
           <span className="snipe-league-chip">
             {league.name}
-            {!shot && (
+            {!shot && !capturing && (
               <button className="link-button" onClick={() => chooseLeague(null)}>
                 Change
               </button>
@@ -273,7 +267,7 @@ export function SnipePage() {
           <p className="muted small">Your shot counts in that league and uses its reload time.</p>
           <ul className="league-picker">
             {leagues.data.map((l) => {
-              const until = reloads.data?.[l.id]
+              const until = l.myCooldownUntil
               return (
                 <li key={l.id}>
                   <button className="league-choice" onClick={() => chooseLeague(l.id)}>
@@ -286,14 +280,13 @@ export function SnipePage() {
                     {until && Date.parse(until) > now ? (
                       <CooldownBadge until={until} kind="reloading" />
                     ) : (
-                      <span className="badge badge-ready">{reloads.loading ? '…' : 'Ready'}</span>
+                      <span className="badge badge-ready">{leagues.loading ? '…' : 'Ready'}</span>
                     )}
                   </button>
                 </li>
               )
             })}
           </ul>
-          {reloads.error && <p className="error small">{reloads.error}</p>}
         </div>
       )}
 
@@ -326,7 +319,8 @@ export function SnipePage() {
                 Join a league to start sniping
               </Link>
             ) : (
-              <MotionTrigger started={started} onStart={() => setStarted(true)} armed={canShoot}
+              <MotionTrigger started={started} motion={triggerMode === 'motion'} armed={canShoot}
+                onStart={(motion) => setTriggerMode(motion ? 'motion' : 'manual')}
                 onFire={(fired) => { void shoot(fired) }} />
             )}
           </div>

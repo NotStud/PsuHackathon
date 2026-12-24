@@ -1,0 +1,17 @@
+[
+  {
+    "AllowedOrigins": [
+      "https://sniped.photo",
+      "https://www.sniped.photo"
+    ],
+    "AllowedMethods": [
+      "GET",
+      "PUT"
+    ],
+    "AllowedHeaders": [
+      "Content-Type",
+      "If-None-Match"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]

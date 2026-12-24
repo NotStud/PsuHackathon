@@ -6,13 +6,23 @@ from pydantic import NaiveDatetime
 def utc_now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
+class MediaTicket(SQLModel, table=True):
+    """Unclaimed uploads and retired objects, both safe to remove after expiry."""
+    __tablename__ = "media_tickets"
+
+    key: str = Field(primary_key=True)
+    owner: int = Field(index=True)
+    size: int
+    expires: NaiveDatetime = Field(index=True)
+
+
 # Registered players
 class Player(SQLModel, table=True):
     __tablename__ = "players"
 
     id: int | None = Field(default=None, primary_key=True)
     display_name: str
-    avatar_url: str | None = None  # small JPEG data URL, served by GET /api/players/{id}/avatar
+    avatar_url: str | None = None  # R2 reference or small local JPEG, served by GET /api/players/{id}/avatar
 
 
 # Individual game sessions
@@ -96,6 +106,14 @@ class LeagueSnipe(SQLModel, table=True):
     headshot: bool = False  # the app saw the crosshair on the target's head
     missed: bool = False  # the app saw nobody in the crosshair; counts only once a "hit" challenge passes
     created_at: NaiveDatetime = Field(default_factory=utc_now)
+
+
+class SnipeThumbnail(SQLModel, table=True):
+    """Only paired uploads have a preview. Existing snipes keep their original URL."""
+    __tablename__ = "snipe_thumbnails"
+
+    snipe_id: int = Field(foreign_key="league_snipes.id", primary_key=True)
+    ref: str
 
 
 class Account(SQLModel, table=True):

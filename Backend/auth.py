@@ -1,4 +1,8 @@
 """Email/password accounts; credentials never appear in player responses."""
+import media_store
+from fastapi import Response
+from fastapi.responses import RedirectResponse
+from models import LeagueMember
 import hashlib
 import hmac
 import secrets
@@ -44,7 +48,11 @@ def token_hash(authorization):
 
 
 def user_json(player):
-    return dict(id=str(player.id), displayName=player.display_name, avatarColor='#6366f1')
+    avatar = None
+    if player.avatar_url:
+        version = hashlib.sha256(player.avatar_url.encode()).hexdigest()[:16]
+        avatar = f"/api/players/{player.id}/avatar?v={version}"
+    return dict(id=str(player.id), displayName=player.display_name, avatarColor='#6366f1', avatarUrl=avatar)
 
 
 def account_session(session, authorization):
@@ -175,3 +183,48 @@ def logout(session: SessionDep, authorization: Authorization = None):
     return dict(message='Signed out')
 
 
+
+
+MAX_AVATAR_BYTES = 64 * 1024
+
+
+class AvatarInput(BaseModel):
+    avatarUrl: str | None
+
+
+@router.post("/me/avatar")
+def set_avatar(body: AvatarInput, session: SessionDep, player: Annotated[Player, Depends(current_player)]):
+    ref = body.avatarUrl
+    if ref is not None:
+        mime, data = media_store.decode(ref, MAX_AVATAR_BYTES)
+        if mime != "image/jpeg" or not data.startswith(bytes.fromhex("ffd8ff")):
+            raise HTTPException(422, "Expected a JPEG profile photo.")
+        if media_store.enabled():
+            ref = media_store.put(f"avatars/{player.id}/{secrets.token_hex(16)}.jpg", mime, data)
+    player = session.exec(select(Player).where(Player.id == player.id).with_for_update()
+                          .execution_options(populate_existing=True)).one()
+    media_store.retire(session, player.avatar_url)
+    player.avatar_url = ref
+    session.commit()
+    return user_json(player)
+
+
+def get_avatar(player_id: int, session: Session):
+    ref = session.exec(select(Player.avatar_url).where(Player.id == player_id)).first()
+    if not ref:
+        raise HTTPException(404, "No profile photo.")
+    if ref.startswith("r2:"):
+        return RedirectResponse(media_store.download(ref), headers={"Cache-Control": "private, no-store"})
+    mime, data = media_store.decode(ref, MAX_AVATAR_BYTES)
+    return Response(data, media_type=mime, headers={"Cache-Control": "private, max-age=300", "Vary": "Authorization"})
+
+
+@router.get("/players/{player_id}/avatar")
+def avatar(player_id: int, session: SessionDep, viewer: Annotated[Player, Depends(current_player)]):
+    if player_id != viewer.id:
+        mine = select(LeagueMember.league_id).where(LeagueMember.player_id == viewer.id)
+        shared = session.exec(select(LeagueMember.league_id).where(
+            LeagueMember.player_id == player_id, LeagueMember.league_id.in_(mine))).first()
+        if shared is None:
+            raise HTTPException(403, "No shared league.")
+    return get_avatar(player_id, session)

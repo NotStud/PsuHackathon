@@ -5,7 +5,7 @@ A camera-based assassin game built for the PSU Hackathon. Create a league, invit
 ## Features
 
 - Accounts, profile photos, and private leagues joined by code
-- Phone camera with a motion-triggered shot and automatic hit/headshot detection
+- Phone camera with a shutter button, optional flick trigger and automatic hit/headshot detection
 - Leaderboards, bounty and first-place bonuses, immunity, and shooter cooldowns
 - Photo proof, kill-cam clips, and challenges settled by league votes
 - Custom crosshairs and gunshot sounds
@@ -41,7 +41,7 @@ Open [localhost:5173](http://localhost:5173). Vite forwards `/api` requests to t
 
 Create an account, create a league, and share its code from the league details page. Friends can use **Join with code** to enter it.
 
-Phone camera and motion controls need HTTPS and browser permissions. In Codespaces, forward port **5173** and open its HTTPS URL on your phone. Localhost works for testing the UI on your computer; shooting needs a device with motion sensors.
+Phone camera and motion controls need HTTPS and browser permissions. In Codespaces, forward port **5173** and open its HTTPS URL on your phone. On localhost, select a league, press **Start**, then use the camera button. Motion permission is optional for tap capture.
 
 ## Use Supabase
 

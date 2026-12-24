@@ -49,10 +49,6 @@ export class CameraRig {
     await this.video.play();
   }
 
-  get mimeType() {
-    return MIME_TYPES.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
-  }
-
   // Starts the clip and the frame buffer. Call this when the player "arms".
   startRecording() {
     if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop();
@@ -61,16 +57,21 @@ export class CameraRig {
     const chunks = [];
     this.chunks = chunks;
     this.recorder = null;
-    try {
-      const mimeType = this.mimeType;
-      const recorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
-      recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
-      recorder.finished = new Promise(resolve => recorder.addEventListener('stop', resolve, { once: true }));
-      recorder.start(250);
-      this.recorder = recorder;
-    } catch (err) {
-      // No video on this browser or camera; the shot still works, just without a clip.
-      console.warn('Video recording unavailable:', err);
+    // Some devices advertise a codec but cannot start its encoder for this stream.
+    if (window.MediaRecorder) {
+      for (const mimeType of [...MIME_TYPES, '']) {
+        try {
+          if (mimeType && !MediaRecorder.isTypeSupported(mimeType)) continue;
+          const recorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
+          recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+          recorder.finished = new Promise(resolve => recorder.addEventListener('stop', resolve, { once: true }));
+          recorder.start(250);
+          this.recorder = recorder;
+          break;
+        } catch (err) {
+          if (!mimeType) console.warn('Video recording unavailable:', err);
+        }
+      }
     }
     this.recordingStartedAt = performance.now();
     this._startFrames();
@@ -104,14 +105,21 @@ export class CameraRig {
 
   _startFrames() {
     this.frames = [];
+    // At most 20 fps. Seven frames cover the trigger's 250 ms pre-flick window.
+    const frames = this.frames;
     this.capturing = true;
     const tick = () => {
-      if (!this.capturing) return;
+      if (!this.capturing || this.frames !== frames) return;
+      const now = performance.now();
+      if (frames.length && now - frames[frames.length - 1].t < 50) {
+        this._schedule(tick);
+        return;
+      }
       // Reuse the oldest canvas once the ring is full instead of allocating new ones.
       const canvas = this.frames.length >= this.bufferFrames
         ? this.frames.shift().canvas
         : document.createElement('canvas');
-      this.frames.push({ canvas: this._grab(canvas), t: performance.now() });
+      this.frames.push({ canvas: this._grab(canvas), t: now });
       this._schedule(tick);
     };
     this._schedule(tick);
@@ -119,6 +127,7 @@ export class CameraRig {
 
   _stopFrames() {
     this.capturing = false;
+    this.frames = [];
   }
 
   _schedule(fn) {
@@ -128,11 +137,12 @@ export class CameraRig {
 
   _grab(canvas) {
     const { videoWidth: w, videoHeight: h } = this.video;
-    // The centered part a digital zoom shows, at full resolution (shrunk to frameWidth at most).
+    // The centered part a digital zoom shows, at full resolution (frameWidth caps the longest side).
     const cropW = w / this.digitalZoom, cropH = h / this.digitalZoom;
-    const scale = Math.min(1, this.frameWidth / cropW);
-    canvas.width = Math.round(cropW * scale);
-    canvas.height = Math.round(cropH * scale);
+    const scale = Math.min(1, this.frameWidth / Math.max(cropW, cropH));
+    const width = Math.round(cropW * scale), height = Math.round(cropH * scale);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     canvas.getContext('2d').drawImage(this.video, (w - cropW) / 2, (h - cropH) / 2, cropW, cropH,
       0, 0, canvas.width, canvas.height);
     return canvas;

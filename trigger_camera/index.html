@@ -68,6 +68,7 @@
     <label>Sensitivity <input id="threshold" type="range" min="20" max="360" step="1"><span id="thresholdVal"></span>°/s</label>
     <div class="row">
       <button id="start">Start</button>
+      <button id="shutter" type="button" hidden>Take photo</button>
     </div>
   </div>
 
@@ -133,29 +134,31 @@
         });
     }
 
+    $('shutter').onclick = () => trigger.takePhoto();
+
     $('start').onclick = async () => {
+      $('start').disabled = true;
       try {
         // iOS only allows these from inside the tap, before any await.
-        const motionAllowed = FlickTrigger.requestPermission();
+        const motionAllowed = FlickTrigger.requestPermission().then(() => true, () => false);
         audio ||= new (window.AudioContext || window.webkitAudioContext)();
-        await motionAllowed;
+        const motion = await motionAllowed;
         await (cameraStarting || (cameraStarting = startCamera()));
         $('start').hidden = true;
-        arm();
+        arm(motion);
       } catch (err) {
         setStatus(err.message || String(err));
+      } finally {
+        $('start').disabled = false;
       }
     };
 
-    // Armed as soon as the camera is open: a flick takes the shot, no extra tap.
-    function arm() {
+    function arm(motion) {
       cam.startRecording();
-      trigger.arm();
+      trigger.arm(motion);
+      $('shutter').hidden = false;
       $('crosshair').classList.add('armed');
-      setStatus('Aim, then flick the phone up to shoot');
-      setTimeout(() => {
-        if (!trigger.hasSensor) setStatus('No motion detected. Reload and allow Motion & Orientation');
-      }, 1000);
+      setStatus(motion && trigger.hasSensor ? 'Tap Take photo or flick to shoot' : 'Tap Take photo to shoot');
     }
 
     // The shot waiting on the result screen; it only uploads when Send is tapped.
@@ -190,6 +193,7 @@
     };
 
     async function onFire({ firedAt, steadyAt, peakRate }) {
+      $('shutter').hidden = true;
       bang();
       $('crosshair').classList.remove('armed');
       setStatus('Bang!');
