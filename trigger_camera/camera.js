@@ -49,10 +49,6 @@ export class CameraRig {
     await this.video.play();
   }
 
-  get mimeType() {
-    return MIME_TYPES.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
-  }
-
   // Starts the clip and the frame buffer. Call this when the player "arms".
   startRecording() {
     if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop();
@@ -61,16 +57,21 @@ export class CameraRig {
     const chunks = [];
     this.chunks = chunks;
     this.recorder = null;
-    try {
-      const mimeType = this.mimeType;
-      const recorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
-      recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
-      recorder.finished = new Promise(resolve => recorder.addEventListener('stop', resolve, { once: true }));
-      recorder.start(250);
-      this.recorder = recorder;
-    } catch (err) {
-      // No video on this browser or camera; the shot still works, just without a clip.
-      console.warn('Video recording unavailable:', err);
+    // Some devices advertise a codec but cannot start its encoder for this stream.
+    if (window.MediaRecorder) {
+      for (const mimeType of [...MIME_TYPES, '']) {
+        try {
+          if (mimeType && !MediaRecorder.isTypeSupported(mimeType)) continue;
+          const recorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
+          recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+          recorder.finished = new Promise(resolve => recorder.addEventListener('stop', resolve, { once: true }));
+          recorder.start(250);
+          this.recorder = recorder;
+          break;
+        } catch (err) {
+          if (!mimeType) console.warn('Video recording unavailable:', err);
+        }
+      }
     }
     this.recordingStartedAt = performance.now();
     this._startFrames();

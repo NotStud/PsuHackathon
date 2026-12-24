@@ -47,9 +47,17 @@ export class FlickTrigger {
     }
   }
 
-  arm() {
+  arm(motionEnabled = true) {
     this.armed = true;
+    this.motionEnabled = motionEnabled;
     this.lastQuietAt = null;
+  }
+
+  takePhoto() {
+    if (!this.armed) return;
+    // A tap uses the latest frame, not the earlier steady frame used for a flick.
+    const now = performance.now();
+    this._fire({ firedAt: now, steadyAt: now, peakRate: 0 });
   }
 
   disarm() {
@@ -110,7 +118,7 @@ export class FlickTrigger {
     const strength = mostlyUpDown ? Math.abs(pitch) : 0;
     this.onSample({ pitch, side, total, steady, strength });
 
-    if (this.armed && strength >= this.threshold) {
+    if (this.armed && this.motionEnabled && strength >= this.threshold) {
       // Never reach back more than 250 ms for the photo, or it may predate the aim.
       const steadyAt = Math.max(this.lastQuietAt ?? now, now - 250);
       this._fire({ firedAt: now, steadyAt, peakRate: pitch });
